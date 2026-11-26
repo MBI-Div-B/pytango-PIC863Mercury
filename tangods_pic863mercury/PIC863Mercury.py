@@ -17,7 +17,7 @@ from tango.server import device_property
 from tango import AttrWriteType, DevState
 # Additional import
 import serial
-import time
+import threading
 
 __all__ = ["PIC863Mercury", "main"]
 
@@ -46,7 +46,7 @@ class PIC863Mercury(Device):
     # connection settings
     PARITY = serial.PARITY_NONE # serial.PARITY_NONE, serial.PARITY_ODD, serial.PARITY_EVEN
     FLOWCONTROL = "none" # "none", "software", "hardware", "sw/hw"
-    TIMEOUT = 0
+    TIMEOUT = 1.0
     BYTESIZE = 8
     STOPBITS = 1
 
@@ -158,6 +158,8 @@ class PIC863Mercury(Device):
         self.set_state(DevState.INIT)
 
         self.__conversion = 1.0
+        self._serial_lock = threading.RLock()
+        self._serial_synchronized = False
 
         # configure serial
         self.serial = serial.Serial()
@@ -206,12 +208,13 @@ class PIC863Mercury(Device):
         destructor and by the device Init command.
         """
 
-        # close serial port
-        self.close()
-
-        # turn off servo mode if necessary
-        if self.NeedsServo:
-            self.ServoDisable()
+        try:
+            if self.NeedsServo and self.serial.is_open and self._serial_synchronized:
+                self.ServoDisable()
+            elif self.NeedsServo and self.serial.is_open:
+                self.warn_stream("cannot disable servo on an unsynchronized connection")
+        finally:
+            self.close()
 
         self.set_status("The device is in OFF state")
         self.set_state(DevState.OFF)
@@ -387,72 +390,102 @@ class PIC863Mercury(Device):
     @command(
     )
     def open(self):
-        try:
-            self.serial.open()
+        with self._serial_lock:
+            try:
+                self.serial.open()
+                self.serial.reset_input_buffer()
+            except serial.SerialException:
+                self.error_stream("failed to open {:s}".format(self.Port))
+                raise
+            self._serial_synchronized = True
             self.info_stream("connected to {:s}".format(self.Port))
-        except Exception:
-            self.error_stream("failed to open {:s}".format(self.Port))
-            sys.exit(255)
 
         pass
 
     def is_open_allowed(self):
-        if self.get_state() in [DevState.ON, DevState.FAULT]:
-            return False
-        return True
+        return not self.serial.is_open
 
     @command(
     )
     def close(self):
-        try:
-            self.serial.close()
-            self.info_stream("closed connection on {:s}".format(self.Port))
-        except Exception:
-            self.warn_stream("could not close connection on {:s}".format(self.Port))
+        with self._serial_lock:
+            self._serial_synchronized = False
+            try:
+                self.serial.close()
+                self.info_stream("closed connection on {:s}".format(self.Port))
+            except serial.SerialException:
+                self.warn_stream("could not close connection on {:s}".format(self.Port))
+                raise
 
         pass
 
     def is_close_allowed(self):
-        if self.get_state() in [DevState.OFF]:
-            return False
-        return True
+        return self.serial.is_open
 
     @command(
         dtype_in='DevString',
         dtype_out='DevString',
     )
     def write_read(self, cmd):
-        cmd = str(self.CtrlID)+" "+cmd+"\n"
+        cmd = cmd.strip(" \t\r\n")
+        if not cmd or "\n" in cmd or "\r" in cmd:
+            raise ValueError("Send exactly one controller command")
+        control_queries = (chr(4), chr(5), chr(7), chr(8))
+        is_control = cmd in control_queries + (chr(24),)
+        expects_reply = cmd in control_queries or cmd.split()[0].endswith("?")
 
-        self.debug_stream("write command: {:s}".format(cmd))
-        self.serial.write(cmd.encode("utf-8"))
-        self.serial.flush()
-        time.sleep(0.02)
-        res = self.serial.read_all()
-        res = res.decode("utf-8")
-        self.debug_stream("read response: {:s}".format(res))
-        ctrlPrefix = "0 "+str(self.CtrlID)+" "
-        axisPrefix = str(self.Axis)+"="
+        with self._serial_lock:
+            if not self._serial_synchronized:
+                raise RuntimeError("Serial connection is not synchronized; close and reopen it")
+            try:
+                self._send(cmd, is_control)
+                res = self._read_response(cmd) if expects_reply else ""
+                if cmd.upper() != "ERR?":
+                    self._send("ERR?")
+                    errcode = self._read_response("ERR?").strip()
+                    try:
+                        error = int(errcode)
+                    except ValueError:
+                        raise ValueError("Invalid ERR? response: {!r}".format(errcode))
+                else:
+                    error = 0
+            except (serial.SerialException, OSError, UnicodeError, ValueError):
+                self._serial_synchronized = False
+                raise
 
-        res = res.replace(ctrlPrefix,"")
-        res = res.replace(axisPrefix,"")
+            expected_stop = error == 10 and (cmd == chr(24) or cmd.upper() == "STP")
+            if error and cmd != chr(4) and not expected_stop:
+                message = "controller returned error code {} for {!r}".format(error, cmd)
+                self.error_stream(message)
+                raise RuntimeError(message)
 
-        if res.find("=")>-1:
-            res = res.split("=")[1]
+            if "\n" not in res.rstrip("\n") and "=" in res:
+                res = res.split("=", 1)[1]
+            return res
 
-        # get error code
-        errcmd = str(self.CtrlID)+" ERR?\n"
-        self.serial.write(errcmd.encode("utf-8"))
-        self.serial.flush()
-        time.sleep(0.02)
-        errcode = self.serial.read_all()
-        errcode = errcode.decode("utf-8")
-        self.debug_stream("error code: {:s}".format(errcode))
+    def _send(self, cmd, is_control=False):
+        wire = "{} {}{}".format(self.CtrlID, cmd, "" if is_control else "\n")
+        self.debug_stream("write command: {!r}".format(wire))
+        data = wire.encode("utf-8")
+        if self.serial.write(data) != len(data):
+            raise serial.SerialException("Incomplete serial write for {!r}".format(cmd))
 
-        errcode = errcode.replace(ctrlPrefix,"")
-        if errcode!="0\n" and cmd!=str(self.CtrlID)+" "+chr(4)+"\n":
-            self.error_stream("controller returned error code {:s}".format(errcode))
-
+    def _read_response(self, cmd):
+        lines = []
+        while True:
+            line = self.serial.read_until(b"\n", 65536)
+            if not line.endswith(b"\n"):
+                raise TimeoutError("Incomplete response to {!r}: {!r}".format(cmd, line))
+            lines.append(line.decode("latin-1" if cmd == chr(7) else "utf-8"))
+            if not line.endswith(b" \n"):
+                break
+            if len(lines) >= 1024:
+                raise ValueError("Response to {!r} has too many lines".format(cmd))
+        res = "".join(lines)
+        self.debug_stream("read response: {!r}".format(res))
+        prefix = "0 {} ".format(self.CtrlID)
+        if res.startswith(prefix):
+            res = res[len(prefix):]
         return res
 
 
